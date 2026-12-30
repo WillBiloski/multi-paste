@@ -120,6 +120,61 @@ do {
 
 do {
     let (pasteboard, history) = fresh()
+    let start = Date()
+    copy("a", to: pasteboard); history.poll(now: start)
+    history.lifetime = 60; history.expire(now: start + 59)
+    check(history.clips.count == 1, "a shorter timer keeps newer copies")
+    history.expire(now: start + 60)
+    check(history.clips.isEmpty, "a shorter timer applies to what's already saved")
+    history.lifetime = 0
+    copy("b", to: pasteboard); history.poll(now: start); history.expire(now: start + 1_000_000)
+    check(history.clips.count == 1, "with the timer off, copies stay")
+}
+
+do {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("multipaste-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let file = folder.appendingPathComponent("pins.plist")
+    let pasteboard = NSPasteboard.withUniqueName()
+    let history = ClipHistory(pasteboard: pasteboard, pinsFile: file)
+    func titles(_ clips: [Clip]) -> [String] { clips.map(\.title) }
+
+    for word in ["one", "two", "three"] { copy(word, to: pasteboard); history.poll() }
+    try! history.pin(history.clips[2]); try! history.pin(history.clips[0])
+    check(titles(history.pins) == ["one", "three"] && titles(history.clips) == ["two"], "pinning moves a copy to the pins")
+
+    copy("one", to: pasteboard); history.poll()
+    check(titles(history.clips) == ["two"], "copying something pinned doesn't list it twice")
+
+    history.clear(); history.expire(now: Date() + 1_000_000)
+    check(titles(history.pins) == ["one", "three"], "pins survive clearing and the timer")
+
+    let reopened = ClipHistory(pasteboard: .withUniqueName(), pinsFile: file)
+    check(reopened.pins == history.pins, "pins survive a restart")
+    let mode = try! FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int
+    check(mode == 0o600, "only you can read the pins file")
+
+    try! history.unpin(history.pins[0], now: Date() + 200); history.expire(now: Date() + 400)
+    check(titles(history.pins) == ["three"] && titles(history.clips) == ["one"], "unpinning moves it back with a fresh timer")
+
+    try! history.delete(history.pins[0]); try! history.delete(history.clips[0]); history.poll()
+    check(history.pins.isEmpty && history.clips.isEmpty, "deleting works on both and nothing comes back")
+    check(ClipHistory(pasteboard: .withUniqueName(), pinsFile: file).pins.isEmpty, "a deleted pin is gone from the file too")
+}
+
+do {
+    let (pasteboard, history) = fresh()
+    let link = NSAttributedString(string: "site", attributes: [.link: URL(string: "https://example.com")!, .font: NSFont.boldSystemFont(ofSize: 20)])
+    pasteboard.clearContents(); pasteboard.writeObjects([link]); history.poll()
+    history.select(history.clips[0].plain)
+    check(pasteboard.types?.contains(.rtf) == false && pasteboard.string(forType: .string) == "site", "plain text drops the formatting")
+
+    pasteboard.clearContents(); pasteboard.writeObjects([NSURL(fileURLWithPath: "/etc/hosts")]); history.poll()
+    check(history.clips[0].plain == history.clips[0], "files are left alone by plain text")
+}
+
+do {
+    let (pasteboard, history) = fresh()
     let shot = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2940, pixelsHigh: 1912, bitsPerSample: 8, samplesPerPixel: 4,
                                 hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
     let png = shot.representation(using: .png, properties: [:])!

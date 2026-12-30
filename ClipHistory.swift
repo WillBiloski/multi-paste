@@ -18,7 +18,7 @@ struct Clip: Equatable {
     ]
 
     let items: [[PasteType: Data]]
-    let copiedAt: Date
+    var copiedAt: Date
     /// A small version of a copied image or image file. Made once here, since full-size screenshots are slow to decode.
     private(set) var preview: NSImage?
 
@@ -38,6 +38,18 @@ struct Clip: Equatable {
         self.copiedAt = copiedAt
         if items.isEmpty { return nil }
         preview = makePreview()
+    }
+
+    init(items: [[PasteType: Data]], copiedAt: Date = Date()) {
+        self.items = items
+        self.copiedAt = copiedAt
+        preview = makePreview()
+    }
+
+    /// The same clip without fonts, colors and links. Images and files have no plain version, so they stay as they are.
+    var plain: Clip {
+        guard files.isEmpty, let text else { return self }
+        return Clip(items: [[.string: Data(text.utf8)]], copiedAt: copiedAt)
     }
 
     func write(to pasteboard: NSPasteboard) { Self.write(items, to: pasteboard) }
@@ -109,18 +121,32 @@ struct Clip: Equatable {
     }
 }
 
-/// Watches a pasteboard and remembers what was recently copied to it, newest first. Lives in memory only.
+/// Watches a pasteboard and remembers what was recently copied to it, newest first. Recent clips live in memory only.
+/// Pinned clips are saved to a file so they survive a restart.
 final class ClipHistory {
     static let limit = 20
-    static let lifetime: TimeInterval = 5 * 60
+
+    /// How long recent clips are kept, in seconds. 0 keeps them until the app quits.
+    var lifetime: TimeInterval = 5 * 60
 
     private(set) var clips: [Clip] = []
+    private(set) var pins: [Clip] = []
+    private let pinsFile: URL?
     private let pasteboard: NSPasteboard
     private var seenChange = -1
     /// What was on the pasteboard before a pick, and the change count of that pick.
     private var setAside: (contents: [[Clip.PasteType: Data]], pick: Int)?
 
-    init(pasteboard: NSPasteboard) { self.pasteboard = pasteboard }
+    init(pasteboard: NSPasteboard, pinsFile: URL? = nil) {
+        self.pasteboard = pasteboard
+        self.pinsFile = pinsFile
+        if let pinsFile, let data = try? Data(contentsOf: pinsFile),
+           let saved = try? PropertyListDecoder().decode([[[String: Data]]].self, from: data) {
+            pins = saved.map { items in
+                Clip(items: items.map { item in Dictionary(uniqueKeysWithValues: item.map { (Clip.PasteType($0), $1) }) })
+            }
+        }
+    }
 
     /// macOS has no "clipboard changed" notification, so this is called on a timer. It's cheap when nothing changed.
     func poll(now: Date = Date()) {
@@ -130,7 +156,7 @@ final class ClipHistory {
         guard pasteboard.types?.isEmpty == false else { return }
         seenChange = change
 
-        guard let clip = Clip(from: pasteboard, copiedAt: now) else { return }
+        guard let clip = Clip(from: pasteboard, copiedAt: now), !pins.contains(clip) else { return }
         clips.removeAll { $0 == clip }
         clips.insert(clip, at: 0)
         clips.removeLast(max(0, clips.count - Self.limit))
@@ -138,7 +164,8 @@ final class ClipHistory {
 
     /// Forgets clips once they're too old. Copying something again restarts its time; pasting it doesn't.
     func expire(now: Date = Date()) {
-        clips.removeAll { now.timeIntervalSince($0.copiedAt) >= Self.lifetime }
+        guard lifetime > 0 else { return }
+        clips.removeAll { now.timeIntervalSince($0.copiedAt) >= lifetime }
     }
 
     /// Puts a saved clip back on the pasteboard. The list keeps its order so you can pick several in a row.
@@ -171,5 +198,47 @@ final class ClipHistory {
         seenChange = pasteboard.changeCount
     }
 
+    /// Forgets the recent clips. Pinned ones stay.
     func clear() { clips.removeAll() }
+
+    // MARK: Pinning and deleting
+
+    func pin(_ clip: Clip) throws {
+        guard !pins.contains(clip) else { return }
+        clips.removeAll { $0 == clip }
+        pins.append(clip) // At the end, so the numbers of the other pins don't change.
+        try savePins()
+    }
+
+    /// Moves a pin back to the recent clips, with its full time left.
+    func unpin(_ clip: Clip, now: Date = Date()) throws {
+        guard let index = pins.firstIndex(of: clip) else { return }
+        var clip = pins.remove(at: index)
+        clip.copiedAt = now
+        clips.insert(clip, at: 0)
+        clips.removeLast(max(0, clips.count - Self.limit))
+        try savePins()
+    }
+
+    func delete(_ clip: Clip) throws {
+        clips.removeAll { $0 == clip }
+        guard pins.contains(clip) else { return }
+        pins.removeAll { $0 == clip }
+        try savePins()
+    }
+
+    private func savePins() throws {
+        guard let pinsFile else { return }
+        let files = FileManager.default
+        // Only your account can open the folder or the file.
+        try files.createDirectory(at: pinsFile.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                  attributes: [.posixPermissions: 0o700])
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        let data = try encoder.encode(pins.map { clip in
+            clip.items.map { item in Dictionary(uniqueKeysWithValues: item.map { ($0.rawValue, $1) }) }
+        })
+        try data.write(to: pinsFile, options: .atomic)
+        try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: pinsFile.path)
+    }
 }
