@@ -174,6 +174,42 @@ do {
 }
 
 do {
+    // Some apps only copy the formatted version, so the plain one has to be made from it.
+    let (pasteboard, history) = fresh()
+    func types() -> [NSPasteboard.PasteboardType]? { pasteboard.pasteboardItems?.first?.types }
+    func plain(_ data: Data, _ type: NSPasteboard.PasteboardType, png: Data? = nil) -> String? {
+        let item = NSPasteboardItem()
+        item.setData(data, forType: type)
+        if let png { item.setData(png, forType: .png) }
+        pasteboard.clearContents(); pasteboard.writeObjects([item]); history.poll()
+        history.select(history.clips[0].plain)
+        return types() == [.string] ? pasteboard.string(forType: .string) : nil
+    }
+    func html(_ string: String) -> String? { plain(Data(string.utf8), .html) }
+
+    check(html("<meta charset='utf-8'><b>Bold</b> <a href='https://example.com'>link</a>,\n  café &amp; 😀") == "Bold link, café & 😀",
+          "plain text of HTML drops the formatting")
+    check(history.clips[0].title == "Bold link, café & 😀", "HTML shows its words in the list")
+    history.select(history.clips[0])
+    check(types() == [.html], "picking HTML normally keeps it as it was copied")
+    check(html("<style>p{color:red}</style><h1>Title</h1><p>One<br>two</p><ul><li>A</li><li>B</li></ul><script>x()</script>")
+          == "Title\nOne\ntwo\nA\nB", "plain text of HTML keeps the lines")
+    check(html("<article><section><p>One</p></section><p>Two</p></article>") == "One\nTwo", "newer HTML tags work")
+    check(html("<pre>if x {\n    y\n}</pre>") == "if x {\n    y\n}", "code keeps its spaces")
+    check(html("<table><tr><td></td><td><p>b</p></td></tr><tr><td>c</td><td></td><td>d</td></tr></table>") == "\tb\nc\t\td",
+          "tables keep their columns")
+
+    let rich = NSAttributedString(string: "Rich", attributes: [.font: NSFont.boldSystemFont(ofSize: 20)])
+    check(plain(rich.rtfd(from: NSRange(location: 0, length: 4))!, .rtfd) == "Rich", "plain text of RTFD drops the formatting")
+    check(plain(Data("https://example.com/a".utf8), .URL) == "https://example.com/a", "plain text of a link is its address")
+
+    let dot = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 8, bitsPerSample: 8, samplesPerPixel: 4,
+                               hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    let picture = plain(Data("<img src='https://example.com/a.png'>Caption".utf8), .html, png: dot.representation(using: .png, properties: [:])!)
+    check(picture == nil && history.clips[0].preview != nil, "a picture copied from a web page stays a picture")
+}
+
+do {
     let (pasteboard, history) = fresh()
     let shot = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2940, pixelsHigh: 1912, bitsPerSample: 8, samplesPerPixel: 4,
                                 hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!

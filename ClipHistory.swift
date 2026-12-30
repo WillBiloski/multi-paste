@@ -18,6 +18,8 @@ struct Clip: Equatable {
     ]
 
     let items: [[PasteType: Data]]
+    /// The words alone. Worked out once here, since formatted copies without a plain version have to be converted.
+    let text: String?
     var copiedAt: Date
     /// A small version of a copied image or image file. Made once here, since full-size screenshots are slow to decode.
     private(set) var preview: NSImage?
@@ -35,6 +37,7 @@ struct Clip: Equatable {
             }
             return saved.isEmpty ? nil : saved
         }
+        text = Self.text(in: items)
         self.copiedAt = copiedAt
         if items.isEmpty { return nil }
         preview = makePreview()
@@ -42,6 +45,7 @@ struct Clip: Equatable {
 
     init(items: [[PasteType: Data]], copiedAt: Date = Date()) {
         self.items = items
+        text = Self.text(in: items)
         self.copiedAt = copiedAt
         preview = makePreview()
     }
@@ -50,6 +54,29 @@ struct Clip: Equatable {
     var plain: Clip {
         guard files.isEmpty, let text else { return self }
         return Clip(items: [[.string: Data(text.utf8)]], copiedAt: copiedAt)
+    }
+
+    private static func text(in items: [[PasteType: Data]]) -> String? {
+        let strings = items.compactMap { item in
+            item[.string].flatMap { String(data: $0, encoding: .utf8) } ?? convertedText(in: item)
+        }
+        return strings.isEmpty ? nil : strings.joined(separator: "\n")
+    }
+
+    /// For copies that only come formatted. (macOS already adds a plain version to RTF.)
+    private static func convertedText(in item: [PasteType: Data]) -> String? {
+        // A picture copied from a web page comes with HTML too, but it's still a picture.
+        guard Set(item.keys).isDisjoint(with: [.fileURL, .png, .tiff, .pdf]) else { return nil }
+        var text: String?
+        if let rtfd = item[.rtfd] {
+            // Pictures inside the text show up as this placeholder character.
+            text = NSAttributedString(rtfd: rtfd, documentAttributes: nil)?.string.replacingOccurrences(of: "\u{FFFC}", with: "")
+        } else if let html = item[.html] {
+            text = HTMLText.read(html)
+        } else if let url = item[.URL] {
+            text = String(data: url, encoding: .utf8)
+        }
+        return text?.contains { !$0.isWhitespace } == true ? text : nil
     }
 
     func write(to pasteboard: NSPasteboard) { Self.write(items, to: pasteboard) }
@@ -70,11 +97,6 @@ struct Clip: Equatable {
             // Finder hands out opaque file-ID URLs; filePathURL turns them into real paths.
             item[.fileURL].flatMap { NSURL(dataRepresentation: $0, relativeTo: nil).filePathURL }
         }
-    }
-
-    var text: String? {
-        let strings = items.compactMap { $0[.string].flatMap { String(data: $0, encoding: .utf8) } }
-        return strings.isEmpty ? nil : strings.joined(separator: "\n")
     }
 
     var image: NSImage? {
@@ -118,6 +140,68 @@ struct Clip: Equatable {
 
     private static func shorten(_ string: String, to length: Int = 60) -> String {
         string.count <= length ? string : string.prefix(length - 1) + "…"
+    }
+}
+
+/// Gets the words out of HTML. AppKit can do this too, but it may download pictures the HTML mentions, and nothing
+/// you copy should cause network traffic.
+private struct HTMLText {
+    private static let skipped: Set = ["head", "style", "script", "title"]
+    private static let blocks: Set = ["address", "blockquote", "center", "dd", "div", "dl", "dt", "form", "h1", "h2", "h3", "h4",
+                                      "h5", "h6", "hr", "li", "ol", "p", "pre", "table", "tr", "ul"]
+    private var text = ""
+
+    static func read(_ html: Data) -> String? {
+        let options: XMLNode.Options = [.documentTidyHTML, .nodeLoadExternalEntitiesNever]
+        guard let root = try? XMLDocument(xmlString: String(decoding: html, as: UTF8.self), options: options).rootElement() else { return nil }
+        var reader = HTMLText()
+        reader.add(root, preformatted: false)
+        while let last = reader.text.last, " \n".contains(last) { reader.text.removeLast() }
+        return reader.text
+    }
+
+    private mutating func add(_ node: XMLNode, preformatted: Bool) {
+        if node.kind == .text {
+            let string = node.stringValue ?? ""
+            if preformatted { text += string } else { addWords(string) }
+            return
+        }
+        let name = node.name?.lowercased() ?? ""
+        guard node.kind == .element, !Self.skipped.contains(name) else { return }
+
+        if name == "br" { text += "\n"; return }
+        if name == "td" || name == "th" { addCell(node); return }
+        let isBlock = Self.blocks.contains(name)
+        if isBlock { startLine() }
+        for child in node.children ?? [] { add(child, preformatted: preformatted || name == "pre") }
+        if isBlock { startLine() }
+    }
+
+    /// Line breaks and repeated spaces in HTML count as one space.
+    private mutating func addWords(_ string: String) {
+        for character in string {
+            if !" \n\t\r\r\n".contains(character) {
+                text.append(character)
+            } else if let last = text.last, !" \n\t".contains(last) {
+                text.append(" ")
+            }
+        }
+    }
+
+    /// Tabs between cells, so a table still pastes into a spreadsheet.
+    private mutating func addCell(_ cell: XMLNode) {
+        var inside = HTMLText()
+        for child in cell.children ?? [] { inside.add(child, preformatted: false) }
+        if cell.previousSibling != nil {
+            while text.last == " " { text.removeLast() }
+            text += "\t"
+        }
+        text += inside.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private mutating func startLine() {
+        while text.last == " " { text.removeLast() }
+        if let last = text.last, last != "\n" { text += "\n" }
     }
 }
 
