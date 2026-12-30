@@ -11,8 +11,9 @@ BUNDLE_ID="com.multipaste.app"
 
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 
-if ! command -v swiftc >/dev/null 2>&1; then
-  echo "swiftc was not found. Run 'xcode-select --install', then run this script again." >&2
+# (swiftc itself always exists: without the tools it's a stub that fails.)
+if ! xcode-select -p >/dev/null 2>&1; then
+  echo "Apple's command line tools are missing. Run 'xcode-select --install', then run this script again." >&2
   exit 1
 fi
 

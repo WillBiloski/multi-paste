@@ -1,4 +1,6 @@
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 
 /// One thing you copied. Usually a single pasteboard item, but copying several files gives one item each.
 struct Clip: Equatable {
@@ -16,8 +18,13 @@ struct Clip: Equatable {
     ]
 
     let items: [[PasteType: Data]]
+    let copiedAt: Date
+    /// A small version of a copied image or image file. Made once here, since full-size screenshots are slow to decode.
+    private(set) var preview: NSImage?
 
-    init?(from pasteboard: NSPasteboard) {
+    static func == (a: Clip, b: Clip) -> Bool { a.items == b.items }
+
+    init?(from pasteboard: NSPasteboard, copiedAt: Date = Date()) {
         guard Self.privateTypes.isDisjoint(with: pasteboard.types ?? []) else { return nil }
         items = (pasteboard.pasteboardItems ?? []).compactMap { item in
             var saved: [PasteType: Data] = [:]
@@ -28,10 +35,14 @@ struct Clip: Equatable {
             }
             return saved.isEmpty ? nil : saved
         }
+        self.copiedAt = copiedAt
         if items.isEmpty { return nil }
+        preview = makePreview()
     }
 
-    func write(to pasteboard: NSPasteboard) {
+    func write(to pasteboard: NSPasteboard) { Self.write(items, to: pasteboard) }
+
+    static func write(_ items: [[PasteType: Data]], to pasteboard: NSPasteboard) {
         pasteboard.clearContents()
         pasteboard.writeObjects(items.map { saved in
             let item = NSPasteboardItem()
@@ -58,6 +69,27 @@ struct Clip: Equatable {
         items.lazy.compactMap { $0[.png] ?? $0[.tiff] ?? $0[.pdf] }.first.flatMap(NSImage.init(data:))
     }
 
+    private func makePreview() -> NSImage? {
+        let source: CGImageSource?
+        if let file = files.first {
+            guard files.count == 1, UTType(filenameExtension: file.pathExtension)?.conforms(to: .image) == true else { return nil }
+            source = CGImageSourceCreateWithURL(file as CFURL, nil)
+        } else if text == nil, let data = items.lazy.compactMap({ $0[.png] ?? $0[.tiff] }).first {
+            source = CGImageSourceCreateWithData(data as CFData, nil)
+        } else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 480, // twice the size below, to stay sharp on Retina screens
+        ]
+        guard let source, let small = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let width = CGFloat(small.width), height = CGFloat(small.height)
+        let scale = min(240 / width, 140 / height, 1)
+        return NSImage(cgImage: small, size: NSSize(width: width * scale, height: height * scale))
+    }
+
     var title: String {
         if let first = files.first {
             return Self.shorten(files.count == 1 ? first.lastPathComponent
@@ -77,33 +109,65 @@ struct Clip: Equatable {
     }
 }
 
-/// Watches a pasteboard and remembers the last things copied to it, newest first. Lives in memory only.
+/// Watches a pasteboard and remembers what was recently copied to it, newest first. Lives in memory only.
 final class ClipHistory {
     static let limit = 20
+    static let lifetime: TimeInterval = 5 * 60
 
     private(set) var clips: [Clip] = []
     private let pasteboard: NSPasteboard
     private var seenChange = -1
+    /// What was on the pasteboard before a pick, and the change count of that pick.
+    private var setAside: (contents: [[Clip.PasteType: Data]], pick: Int)?
 
     init(pasteboard: NSPasteboard) { self.pasteboard = pasteboard }
 
     /// macOS has no "clipboard changed" notification, so this is called on a timer. It's cheap when nothing changed.
-    func poll() {
+    func poll(now: Date = Date()) {
         let change = pasteboard.changeCount
         guard change != seenChange else { return }
         // An app that is midway through copying has cleared the pasteboard but not filled it. Look again next time.
         guard pasteboard.types?.isEmpty == false else { return }
         seenChange = change
 
-        guard let clip = Clip(from: pasteboard) else { return }
+        guard let clip = Clip(from: pasteboard, copiedAt: now) else { return }
         clips.removeAll { $0 == clip }
         clips.insert(clip, at: 0)
         clips.removeLast(max(0, clips.count - Self.limit))
     }
 
+    /// Forgets clips once they're too old. Copying something again restarts its time; pasting it doesn't.
+    func expire(now: Date = Date()) {
+        clips.removeAll { now.timeIntervalSince($0.copiedAt) >= Self.lifetime }
+    }
+
     /// Puts a saved clip back on the pasteboard. The list keeps its order so you can pick several in a row.
     func select(_ clip: Clip) {
         clip.write(to: pasteboard)
+        seenChange = pasteboard.changeCount
+    }
+
+    /// Puts a saved clip on the pasteboard for a single paste. Call `endLoan` afterwards.
+    func lend(_ clip: Clip) {
+        let contents: [[Clip.PasteType: Data]]
+        if let setAside, setAside.pick == pasteboard.changeCount {
+            // Picked again before the last pick was taken back, so the pasteboard isn't holding the latest copy.
+            contents = setAside.contents
+        } else {
+            // Every type, not just the ones the list saves, so the latest copy comes back exactly as it was.
+            contents = (pasteboard.pasteboardItems ?? []).map { item in
+                Dictionary(uniqueKeysWithValues: item.types.compactMap { type in item.data(forType: type).map { (type, $0) } })
+            }
+        }
+        select(clip)
+        setAside = (contents, pasteboard.changeCount)
+    }
+
+    /// Puts back what `lend` replaced, unless something new was copied in the meantime.
+    func endLoan() {
+        defer { setAside = nil }
+        guard let setAside, setAside.pick == pasteboard.changeCount, !setAside.contents.isEmpty else { return }
+        Clip.write(setAside.contents, to: pasteboard)
         seenChange = pasteboard.changeCount
     }
 

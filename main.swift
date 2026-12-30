@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let history = ClipHistory(pasteboard: .general)
     private var statusItem: NSStatusItem!
     private var timer: Timer?
+    private var endLoan: DispatchWorkItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // New icons go to the far left, which on a full menu bar means hidden. Ask for a spot 300 points from the
@@ -32,12 +33,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Newer macOS versions can ask before an app reads what other apps copied. In "Ask" mode that would mean
     /// an alert on every single copy, so hold off and point to the setting from the menu instead.
     private var clipboardBlocked: Bool {
-        guard #available(macOS 15.4, *) else { return false }
-        let access = NSPasteboard.general.accessBehavior
-        return access == .ask || access == .alwaysDeny
+        #if compiler(>=6.1) // Older Xcodes don't know about this setting.
+        if #available(macOS 15.4, *) {
+            let access = NSPasteboard.general.accessBehavior
+            return access == .ask || access == .alwaysDeny
+        }
+        #endif
+        return false
     }
 
     private func checkClipboard() {
+        history.expire()
         if !clipboardBlocked { history.poll() }
     }
 
@@ -55,7 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         if history.clips.isEmpty {
-            menu.addItem(.sectionHeader(title: "Nothing copied yet"))
+            menu.addItem(.sectionHeader(title: "Nothing copied in the last 5 minutes"))
         } else {
             menu.addItem(.sectionHeader(title: "Click to paste, ⌥-click to only copy"))
             for (index, clip) in history.clips.enumerated() {
@@ -63,7 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let item = add(clip.title, #selector(pick), key: index < 9 ? "\(index + 1)" : "", to: menu)
                 item.keyEquivalentModifierMask = []
                 item.representedObject = clip
-                item.image = icon(for: clip)
+                setImage(icon(for: clip), on: item)
                 item.toolTip = clip.text.map { String($0.prefix(1000)) }
             }
         }
@@ -85,39 +91,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func addWarning(_ title: String, pane: String, to menu: NSMenu) {
         let item = add(title, #selector(openPrivacySettings), to: menu)
         item.representedObject = pane
-        item.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Warning")
+        setImage(NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Warning"), on: item)
+    }
+
+    private func setImage(_ image: NSImage?, on item: NSMenuItem) {
+        item.image = image
+        // Since macOS 27, menus hide images unless told otherwise.
+        #if compiler(>=6.4)
+        if #available(macOS 27.0, *) { item.preferredImageVisibility = .visible }
+        #endif
     }
 
     private func icon(for clip: Clip) -> NSImage? {
-        let source: NSImage?
-        if let file = clip.files.first {
-            source = NSWorkspace.shared.icon(forFile: file.path)
-        } else if clip.text == nil {
-            source = clip.image
-        } else {
-            source = nil
-        }
-        guard let source, source.size.width > 0, source.size.height > 0 else { return nil }
-
-        let box = clip.files.isEmpty ? NSSize(width: 64, height: 36) : NSSize(width: 16, height: 16)
-        let scale = min(box.width / source.size.width, box.height / source.size.height, 1)
-        let size = NSSize(width: source.size.width * scale, height: source.size.height * scale)
-        return NSImage(size: size, flipped: false) { rect in
-            source.draw(in: rect)
-            return true
-        }
+        if let preview = clip.preview { return preview }
+        guard let file = clip.files.first else { return nil }
+        let icon = NSWorkspace.shared.icon(forFile: file.path)
+        icon.size = NSSize(width: 16, height: 16)
+        return icon
     }
 
     // MARK: Actions
 
     @objc private func pick(_ sender: NSMenuItem) {
         guard let clip = sender.representedObject as? Clip else { return }
-        history.select(clip)
-        if NSEvent.modifierFlags.contains(.option) { return }
 
-        // Without permission the clip is still on the clipboard, so ⌘V by hand works.
-        let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
-        guard AXIsProcessTrustedWithOptions(prompt as CFDictionary) else { return }
+        // Without permission to press ⌘V, leave the clip on the clipboard so pasting by hand works.
+        guard !NSEvent.modifierFlags.contains(.option), askForAccessibility() else {
+            history.select(clip)
+            return
+        }
+
+        endLoan?.cancel()
+        history.lend(clip)
 
         // Opening the menu never takes focus from the app you were in. Just let it finish closing.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
@@ -127,6 +132,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 event?.post(tap: .cghidEventTap)
             }
         }
+
+        // Then ⌘V goes back to pasting the latest copy. Nothing says when the other app has finished reading the
+        // clipboard, so give it a second. Too soon and a slow app would paste the wrong thing.
+        let endLoan = DispatchWorkItem { [weak self] in self?.history.endLoan() }
+        self.endLoan = endLoan
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: endLoan)
+    }
+
+    /// Whether we're allowed to press ⌘V. If not, macOS shows its own prompt and adds the app to the Settings list.
+    @discardableResult
+    private func askForAccessibility() -> Bool {
+        let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+        return AXIsProcessTrustedWithOptions(prompt as CFDictionary)
     }
 
     @objc private func clearAll() { history.clear() }
@@ -147,6 +165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openPrivacySettings(_ sender: NSMenuItem) {
         guard let pane = sender.representedObject as? String,
               let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") else { return }
+        if pane == "Privacy_Accessibility" { askForAccessibility() }
         NSWorkspace.shared.open(url)
     }
 
